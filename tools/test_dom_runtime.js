@@ -65,6 +65,104 @@ function text(value) {
   return { nodeType: 3, nodeValue: value, parentNode: null, parentElement: null };
 }
 
+function runShadowGcTest() {
+  if (typeof global.gc !== 'function') throw new Error('需要 node --expose-gc');
+  function collectLocal(node, out = []) {
+    for (const child of node.children || []) {
+      if (child.nodeType === 3) out.push(child);
+      else if (child.nodeType === 1) collectLocal(child, out);
+    }
+    return out;
+  }
+  const body = element('BODY');
+  const documentElement = element('HTML');
+  documentElement.appendChild(body);
+  const document = {
+    body,
+    documentElement,
+    createTreeWalker(root) {
+      const nodes = collectLocal(root);
+      let index = 0;
+      return { nextNode() { return nodes[index++] || null; } };
+    },
+    addEventListener() {},
+  };
+  const window = {
+    setTimeout() { return 1; },
+    setInterval() { return 1; },
+    clearInterval() {},
+    requestAnimationFrame(fn) { fn(); return 1; },
+  };
+  const context = {
+    window,
+    document,
+    console: { log() {} },
+    NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+    Element: FakeElement,
+    MutationObserver: class {
+      observe() {}
+    },
+    WeakSet,
+    WeakRef,
+    gc: global.gc,
+  };
+  window.MutationObserver = context.MutationObserver;
+  const probe = `
+function portalRef() {
+  var host = new Element('DIV');
+  host.isConnected = false;
+  var root = host.attachShadow({ mode: 'open' });
+  return new WeakRef(root);
+}
+function makeRefs() {
+  var refs = [];
+  for (var i = 0; i < 50; i++) refs.push(portalRef());
+  return refs;
+}
+window.__shadowRefs = makeRefs();
+
+var host = new Element('DIV');
+host.isConnected = false;
+var root = host.attachShadow({ mode: 'open' });
+var span = new Element('SPAN');
+root.appendChild(span);
+var node = { nodeType: 3, nodeValue: 'Search all models', parentNode: null, parentElement: null };
+span.appendChild(node);
+window.__devinZhDom.rescan();
+if (node.nodeValue !== 'Search all models') throw new Error('disconnected root was walked: ' + node.nodeValue);
+host.isConnected = true;
+window.__devinZhDom.rescan();
+if (node.nodeValue !== '搜索所有模型') throw new Error('live offscreen root was dropped: ' + node.nodeValue);
+`;
+  vm.runInNewContext(
+    fs.readFileSync(path.join(__dirname, '../dist/devin-zh-dom.js'), 'utf8') + '\n' + probe,
+    context,
+  );
+  setImmediate(() => {
+    try {
+      global.gc();
+      global.gc();
+      const refs = context.window.__shadowRefs;
+      let alive = 0;
+      for (let i = 0; i < refs.length; i++) if (refs[i].deref()) alive++;
+      if (alive !== 0) throw new Error('detached shadow roots still alive: ' + alive + '/50');
+      process.exit(0);
+    } catch (err) {
+      console.error(err && err.stack ? err.stack : err);
+      process.exit(1);
+    }
+  });
+}
+
+if (process.env.DEVIN_ZH_GC_CHILD === '1') {
+  try {
+    runShadowGcTest();
+  } catch (err) {
+    console.error(err && err.stack ? err.stack : err);
+    process.exit(1);
+  }
+} else {
+
 const body = element('BODY');
 const documentElement = element('HTML');
 documentElement.appendChild(body);
@@ -171,6 +269,15 @@ const results = [
   [observedTargets.includes(lateRoot), '加载后创建的 shadow root 已纳入同一个 MutationObserver'],
   [skipText.nodeValue === 'Search all models', 'shadow host 外的 translate=no 祖先仍跳过'],
 ];
+const gcRun = require('node:child_process').spawnSync(process.execPath, ['--expose-gc', __filename], {
+  env: { ...process.env, DEVIN_ZH_GC_CHILD: '1' },
+  encoding: 'utf8',
+});
+results.push([gcRun.status === 0, '卸载的 open shadow root 可被 GC，离屏根仍保留']);
+if (gcRun.status !== 0) {
+  console.log(gcRun.stdout || '');
+  console.log(gcRun.stderr || '');
+}
 let failed = 0;
 for (const [ok, label] of results) {
   console.log((ok ? '✓ ' : '✗ ') + label);
@@ -178,3 +285,4 @@ for (const [ok, label] of results) {
 }
 console.log((results.length - failed) + '/' + results.length + ' 通过');
 process.exit(failed ? 1 : 0);
+}

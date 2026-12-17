@@ -11,7 +11,7 @@ const vm = require('vm');
 
 const APP = (() => {
   const c = [process.env.DEVIN_INSTALL,
-    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Devin'), 'C:\Program Files\Devin'];
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Devin'), 'C:\\Program Files\\Devin'];
   for (const p of c) if (p && fs.existsSync(path.join(p, 'Devin.exe'))) return p;
   return null;
 })();
@@ -21,6 +21,7 @@ const chunkDir = path.join(APP, 'resources', 'app', 'out', 'vs', 'workbench',
 const GUARD_RE = /([A-Za-z_$][\w$]*)\.isInitialized\|\|([A-Za-z_$][\w$]*)\(\)/g;
 const RESOURCE_RE = /\{en:\{translation:(?:[\w$]+\?JSON\.parse\(JSON\.stringify\(([\w$]+)\)\):)?([\w$]+)/;
 function detectHost(source, chunk) {
+  GUARD_RE.lastIndex = 0;
   let m;
   while ((m = GUARD_RE.exec(source))) {
     const needle = 'function ' + m[2] + '(';

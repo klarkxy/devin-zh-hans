@@ -435,7 +435,12 @@ function applyWebappI18n(ctx) {
     backup(chunk);
     // 旧式载荷形如 `/*devin-zh*/Mt.isInitialized||Eu(),Mt.addResourceBundle(…)`，
     // 锚点被吞进了载荷里 —— 先整体摘掉，再补回锚点，最后把新载荷插到锚点之前。
-    let next = s.slice(0, a0) + s.slice(b0 + HOST_END.length);
+    // 新形态把分隔逗号写在 HOST_END 之外（`payload + ',' + anchor`）。锚点不在载荷内时，
+    // 这个逗号是注入时加的，必须随载荷一起摘掉。否则守卫若在 `;`、`return `、`(`、`&&`
+    // 或带空白的 `{` 之后，升级会留下 `;,/*devin-zh*/` 这类孤立逗号，node --check 失败
+    // 并放弃更新。旧式载荷把锚点吞在内部，HOST_END 后的逗号属于原文件，不能吃掉。
+    const end0 = b0 + HOST_END.length + (!guardAnchorIn(old) && s[b0 + HOST_END.length] === ',' ? 1 : 0);
+    let next = s.slice(0, a0) + s.slice(end0);
     const redetected = detectHostInSource(next, chunk);
     let anchor = redetected && redetected.anchor;
     if (!anchor) {

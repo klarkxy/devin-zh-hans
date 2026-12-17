@@ -54,17 +54,35 @@
   var shadowRoots = [];
   var shadowSeen = null;
   if (typeof WeakSet === 'function') shadowSeen = new WeakSet();
+  /* Chromium 84+ / Electron 才有 WeakRef。有它就把 open ShadowRoot 弱持有，
+     卸载的菜单、portal、会话视图才能连同子树被回收；没有则退回强引用。 */
+  var hasWeakRef = typeof WeakRef === 'function';
   var observer = null;
   var OBSERVE_OPTIONS = {
     childList: true, subtree: true, characterData: true,
     attributes: true, attributeFilter: ['placeholder']
   };
 
+  function shadowSlot(root) {
+    return hasWeakRef ? new WeakRef(root) : root;
+  }
+  function shadowDeref(slot) {
+    if (hasWeakRef) return slot ? slot.deref() : null;
+    return slot || null;
+  }
+  function shadowTracked(root) {
+    if (shadowSeen) return shadowSeen.has(root);
+    for (var i = 0; i < shadowRoots.length; i++) {
+      if (shadowDeref(shadowRoots[i]) === root) return true;
+    }
+    return false;
+  }
+
   function trackShadowRoot(root) {
     if (!root || root.nodeType !== 11) return;
-    if (shadowSeen ? shadowSeen.has(root) : shadowRoots.indexOf(root) >= 0) return;
+    if (shadowTracked(root)) return;
     if (shadowSeen) shadowSeen.add(root);
-    shadowRoots.push(root);
+    shadowRoots.push(shadowSlot(root));
     if (observer) observer.observe(root, OBSERVE_OPTIONS);
     schedule([root]);
   }
@@ -203,9 +221,16 @@
     if (seen) seen = new WeakSet();
     else visited = [];
     walk(document.body);
+    /* 只丢掉已经被 GC 的槽位。deref 仍成功的离屏根（attachShadow 后还没进文档）
+       不能删，否则还没 appendChild 的根会从观察列表里消失。 */
+    var live = [];
     for (var i = 0; i < shadowRoots.length; i++) {
-      if (shadowRoots[i].host && shadowRoots[i].host.isConnected) walk(shadowRoots[i]);
+      var root = shadowDeref(shadowRoots[i]);
+      if (!root) continue;
+      live.push(shadowRoots[i]);
+      if (root.host && root.host.isConnected) walk(root);
     }
+    shadowRoots = live;
   }
 
   function observe() {
@@ -225,7 +250,10 @@
       if (add.length) schedule(add);
     });
     observer.observe(document.documentElement, OBSERVE_OPTIONS);
-    for (var i = 0; i < shadowRoots.length; i++) observer.observe(shadowRoots[i], OBSERVE_OPTIONS);
+    for (var i = 0; i < shadowRoots.length; i++) {
+      var root = shadowDeref(shadowRoots[i]);
+      if (root) observer.observe(root, OBSERVE_OPTIONS);
+    }
   }
 
   window.__devinZhDom = {
