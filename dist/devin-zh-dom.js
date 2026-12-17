@@ -51,8 +51,52 @@
     else if (visited.length < 400000) visited.push(node);
   }
 
+  var shadowRoots = [];
+  var shadowSeen = null;
+  if (typeof WeakSet === 'function') shadowSeen = new WeakSet();
+  var observer = null;
+  var OBSERVE_OPTIONS = {
+    childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ['placeholder']
+  };
+
+  function trackShadowRoot(root) {
+    if (!root || root.nodeType !== 11) return;
+    if (shadowSeen ? shadowSeen.has(root) : shadowRoots.indexOf(root) >= 0) return;
+    if (shadowSeen) shadowSeen.add(root);
+    shadowRoots.push(root);
+    if (observer) observer.observe(root, OBSERVE_OPTIONS);
+    schedule([root]);
+  }
+
+  function trackShadowHosts(root) {
+    if (!root) return;
+    if (root.shadowRoot) trackShadowRoot(root.shadowRoot);
+    if (!root.querySelectorAll) return;
+    var els = root.querySelectorAll('*');
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].shadowRoot) trackShadowRoot(els[i].shadowRoot);
+    }
+  }
+
+  /* Devin 3.17 把整个 Agent webapp 挂进 open shadow root。钩住 attachShadow 才能
+     看到其后创建的根；devin-model-picker.js 可能先包过此方法，这里链式调用当前实现。 */
+  if (typeof Element === 'function' && Element.prototype
+    && typeof Element.prototype.attachShadow === 'function') {
+    var previousAttachShadow = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init) {
+      var root = previousAttachShadow.apply(this, arguments);
+      if (init && init.mode === 'open') trackShadowRoot(root);
+      return root;
+    };
+  }
+
+  function parentLink(el) {
+    return el && (el.parentElement || (el.parentNode && el.parentNode.host) || null);
+  }
+
   function shouldSkip(node) {
-    for (var el = node.parentElement; el; el = el.parentElement) {
+    for (var el = parentLink(node); el; el = parentLink(el)) {
       if (SKIP_TAGS[el.tagName]) return true;
       if (el.isContentEditable) return true;
       if (el.getAttribute && el.getAttribute('translate') === 'no') return true;
@@ -114,14 +158,18 @@
   function walk(root) {
     if (!root) return;
     if (root.nodeType === 3) { translateNode(root); return; }
-    if (root.nodeType !== 1) return;
-    translatePlaceholder(root);
+    var isElement = root.nodeType === 1;
+    if (!isElement && root.nodeType !== 11) return;
+    if (isElement) {
+      translatePlaceholder(root);
+      if (SKIP_TAGS[root.tagName]) return;
+      if (root.matches && root.matches(SKIP_SEL)) return;
+    }
     if (root.querySelectorAll) {
       var fields = root.querySelectorAll('input[placeholder],textarea[placeholder]');
       for (var i = 0; i < fields.length; i++) translatePlaceholder(fields[i]);
     }
-    if (SKIP_TAGS[root.tagName]) return;
-    if (root.matches && root.matches(SKIP_SEL)) return;
+    trackShadowHosts(root);
     var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode: function (n) {
         return n.nodeValue && n.nodeValue.trim()
@@ -155,16 +203,19 @@
     if (seen) seen = new WeakSet();
     else visited = [];
     walk(document.body);
+    for (var i = 0; i < shadowRoots.length; i++) {
+      if (shadowRoots[i].host && shadowRoots[i].host.isConnected) walk(shadowRoots[i]);
+    }
   }
 
   function observe() {
-    if (!window.MutationObserver) return;
-    new MutationObserver(function (records) {
+    if (!window.MutationObserver || observer) return;
+    observer = new MutationObserver(function (records) {
       var add = [];
       for (var i = 0; i < records.length; i++) {
         var m = records[i];
         if (m.type === 'characterData') {
-          if (m.target && m.target.parentElement) add.push(m.target);
+          if (m.target) add.push(m.target);
         } else if (m.type === 'attributes') {
           add.push(m.target);
         } else {
@@ -172,10 +223,9 @@
         }
       }
       if (add.length) schedule(add);
-    }).observe(document.documentElement, {
-      childList: true, subtree: true, characterData: true,
-      attributes: true, attributeFilter: ['placeholder']
     });
+    observer.observe(document.documentElement, OBSERVE_OPTIONS);
+    for (var i = 0; i < shadowRoots.length; i++) observer.observe(shadowRoots[i], OBSERVE_OPTIONS);
   }
 
   window.__devinZhDom = {

@@ -53,7 +53,7 @@ function loadExtension({ platform, env = {}, appRoot, home = os.homedir(), fileS
       return require(name);
     },
   };
-  vm.runInNewContext(SOURCE + '\nmodule.exports.probe = { findDevinInstall, devinApp, backup };', context);
+  vm.runInNewContext(SOURCE + '\nmodule.exports.probe = { findDevinInstall, devinApp, backup, detectHostInSource, makePayload, stripAnchorTrailingComma };', context);
   return { ...context.module.exports, commands, messages, executions, globalState: fakeContextState };
 }
 
@@ -177,7 +177,10 @@ function makeFixture(t, mac) {
   }
   write(path.join(app, 'product.json'), { version: 'test', checksums });
   const chunk = path.join(app, 'out/vs/workbench/devin-webapp-host/assets/entry-host-editor-mode-menu-test.js');
-  write(chunk, 'var mu={};var Mt={isInitialized:false};function Eu(){Mt.isInitialized=true}Mt.isInitialized||Eu();');
+  write(chunk, 'var mu={sidebar:{a:"A"}},hu={};'
+    + 'var Mt={isInitialized:false,init:function(o){this.resources=o.resources;this.isInitialized=true;return this}};'
+    + 'function Eu({pseudoLocale:t=!1}={}){let n={en:{translation:t?JSON.parse(JSON.stringify(mu)):mu,review:hu}};'
+    + 'return Mt.init({resources:n}),Mt}Mt.isInitialized||Eu();');
   const lp = path.join(home, 'extensions/test.language-pack-zh-hans');
   write(path.join(lp, 'package.json'), { contributes: { localizations: [{ translations: [] }] } });
   write(path.join(lp, 'translations/main.i18n.json'), { contents: { original: { key: 'original' } } });
@@ -270,6 +273,84 @@ for (const layout of fourLayerLoads) {
   });
   }
 }
+
+
+test('webapp host detection covers 3.11, 3.14, and the 3.17.21 decoy shape', () => {
+  const ext = loadExtension({ platform: 'win32', fileSystem: { existsSync: () => false } });
+  const shapes = [
+    ['3.11', 'var mu={};function Eu({pseudoLocale:t=!1}={}){let n={en:{translation:t?JSON.parse(JSON.stringify(mu)):mu,review:hu}};return Mt.init({resources:n}),Mt}Mt.isInitialized||Eu()', 'mu', 'Mt.isInitialized||Eu()'],
+    ['3.14', 'var mu={};function Jd({pseudoLocale:t=!1}={}){let n={en:{translation:t?JSON.parse(JSON.stringify(mu)):mu,review:hu}};return at.init({resources:n}),at}at.isInitialized||Jd()', 'mu', 'at.isInitialized||Jd()'],
+    ['3.17.21', 'var nd,rd;function Kf(e){return!(e.type===`stylesheet`)}function Kf({pseudoLocale:e=!1}={}){let t={en:{translation:nd,review:rd}};return pt.init({resources:t}),pt}function WV(){pt.isInitialized||Kf()}', 'nd', 'pt.isInitialized||Kf()'],
+  ];
+  for (const [name, source, root, anchor] of shapes) {
+    const found = ext.probe.detectHostInSource(source, name);
+    assert.equal(found.root, root, name + ' root');
+    assert.equal(found.anchor, anchor, name + ' anchor');
+  }
+  assert.equal(
+    ext.probe.stripAnchorTrailingComma('function x(){pt.isInitialized||Kf(),}', 'pt.isInitialized||Kf()'),
+    'function x(){pt.isInitialized||Kf()}');
+});
+
+test('3.17.21 payload merges into nd before init, preserves English keys, and is safe when unset', (t) => {
+  const ext = loadExtension({ platform: 'win32', fileSystem: { existsSync: () => false } });
+  const source = 'var nd,rd,id;'
+    + 'var pt={isInitialized:false,use:function(){return this},init:function(o){this.resources=o.resources;this.isInitialized=true;return this}};'
+    + 'function ad(){nd={sidebar:{a:"A",keep:"Keep"}};rd={};id=[]}'
+    + 'function Kf(e){return!(e.type===`stylesheet`)}'
+    + 'function Kf({pseudoLocale:e=!1}={}){let t={en:{translation:nd,review:rd}};return pt.use({}).init({resources:t}),pt}'
+    + 'function WV(){pt.isInitialized||Kf()}';
+  const found = ext.probe.detectHostInSource(source, 'chunk-entry-host-standalone-test.js');
+  assert.equal(found.root, 'nd');
+  assert.equal(found.anchor, 'pt.isInitialized||Kf()');
+
+  const payload = ext.probe.makePayload({ sidebar: { a: '甲' } }, found.root);
+  assert.match(payload, /^\/\*devin-zh\*\/nd&&\(Object\.assign\(nd\.sidebar/);
+  const patched = source.replace(found.anchor, payload + ',' + found.anchor);
+  const tmp = path.join(os.tmpdir(), 'devin-zh-317-chunk-' + process.pid + '-' + Date.now() + '.js');
+  t.after(() => fs.rmSync(tmp, { force: true }));
+  fs.writeFileSync(tmp, patched);
+  const syntax = require('node:child_process').spawnSync(process.execPath, ['--check', tmp], { stdio: 'ignore' });
+  assert.equal(syntax.status, 0);
+
+  const context = {};
+  vm.runInNewContext(patched, context);
+  context.ad();
+  context.WV();
+  assert.equal(context.nd.sidebar.a, '甲');
+  assert.equal(context.nd.sidebar.keep, 'Keep');
+  assert.equal(context.pt.resources.en.translation, context.nd);
+
+  assert.doesNotThrow(() => vm.runInNewContext('var nd;' + payload, {}));
+});
+
+
+test('legacy payload with swallowed anchor is replaced and the guard is restored', (t) => {
+  const fixture = makeFixture(t, true);
+  const anchor = 'Mt.isInitialized||Eu()';
+  const base = 'var mu={sidebar:{a:"A"}},hu={};'
+    + 'var Mt={isInitialized:false,init:function(o){this.resources=o.resources;this.isInitialized=true;return this}};'
+    + 'function Eu({pseudoLocale:t=!1}={}){let n={en:{translation:t?JSON.parse(JSON.stringify(mu)):mu,review:hu}};'
+    + 'return Mt.init({resources:n}),Mt}'
+    + 'function wR(){cL=s(),' + anchor + '}';
+  const legacy = '/*devin-zh*/Mt.isInitialized||Eu(),Mt.addResourceBundle("en","translation",{},true,true)/*/devin-zh*/';
+  write(fixture.chunk, base.replace(anchor, legacy));
+
+  const ext = loadExtension({
+    platform: 'darwin', env: { DEVIN_INSTALL: fixture.inst, DEVIN_HOME: fixture.home },
+    pathModule: path,
+  });
+  ext.activate({ extensionPath: ROOT, subscriptions: [], globalState: ext.globalState });
+
+  const patched = fs.readFileSync(fixture.chunk, 'utf8');
+  assert.equal(patched.split('/*devin-zh*/').length, 2);
+  assert.ok(patched.includes(anchor));
+  assert.ok(!patched.includes('addResourceBundle'));
+  assert.ok(!patched.includes(anchor + ',}') && !patched.includes(anchor + ', }'));
+  assert.ok(patched.indexOf('/*devin-zh*/') < patched.indexOf(anchor));
+  const syntax = require('node:child_process').spawnSync(process.execPath, ['--check', fixture.chunk], { stdio: 'ignore' });
+  assert.equal(syntax.status, 0);
+});
 
 test('backup failure throws before modifying the original target', (t) => {
   const { inst, app, home } = makeFixture(t, true);
