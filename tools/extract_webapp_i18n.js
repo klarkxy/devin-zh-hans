@@ -33,15 +33,33 @@ if (!APP) { console.error('✗ 未找到 Devin 安装'); process.exit(1); }
 const DIR = path.join(APP, 'resources', 'app', 'out', 'vs', 'workbench', 'devin-webapp-host', 'assets');
 
 let chunk = null;
-// 3.11 chunk 名以 entry-host-… 开头；3.14 变为 chunk-entry-host-…。
-// 守卫形态：3.11 是 Mt.isInitialized||Eu()；3.14 是 at.isInitialized||Jd()（资源根 mu 未变）。
-const GUARDS = ['Mt.isInitialized||Eu()', 'at.isInitialized||Jd()'];
+// 与 extension.js 的 detectHostInSource 同一规则：entry-host-* / chunk-entry-host-*
+// 里找 `<I>.isInitialized||<FN>()`，且 FN 的函数体含 `{en:{translation:`。
+// 3.11 / 3.14 是 editor-mode-menu；3.17.21 是 chunk-entry-host-standalone-*，
+// 守卫为 pt.isInitialized||Kf()。硬编码代际锚点会在新入口上直接找不到 chunk。
+const GUARD_RE = /([A-Za-z_$][\w$]*)\.isInitialized\|\|([A-Za-z_$][\w$]*)\(\)/g;
+const RESOURCE_RE = /\{en:\{translation:(?:[\w$]+\?JSON\.parse\(JSON\.stringify\(([\w$]+)\)\):)?([\w$]+)/;
+function isHostChunk(source) {
+  GUARD_RE.lastIndex = 0;
+  let m;
+  while ((m = GUARD_RE.exec(source))) {
+    const needle = 'function ' + m[2] + '(';
+    let at = 0;
+    while ((at = source.indexOf(needle, at)) >= 0) {
+      const body = source.slice(at, at + 800);
+      if (body.includes('{en:{translation:')) {
+        if (RESOURCE_RE.exec(body)) return true;
+      }
+      at += needle.length;
+    }
+  }
+  return false;
+}
 for (const f of fs.readdirSync(DIR)) {
-  if (!(f.startsWith('entry-host-editor-mode-menu')
-    || f.startsWith('chunk-entry-host-editor-mode-menu')) || !f.endsWith('.js')) continue;
+  if (!(f.startsWith('entry-host-') || f.startsWith('chunk-entry-host-')) || !f.endsWith('.js')) continue;
   const p = path.join(DIR, f);
   const src = fs.readFileSync(p, 'utf8');
-  if (GUARDS.some((g) => src.includes(g))) { chunk = p; break; }
+  if (isHostChunk(src)) { chunk = p; break; }
 }
 if (!chunk) { console.error('✗ 未找到 i18n 入口 chunk'); process.exit(1); }
 

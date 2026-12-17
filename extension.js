@@ -277,83 +277,108 @@ function applyExtensionManifests(ctx) {
 }
 
 // ───────────────────────── 第 3 层：webapp i18next ─────────────────────────
-// webapp-host 的 i18n 入口在 entry-host-editor-mode-menu-*.js：
+// webapp-host 的 i18n 入口在 entry-host-*.js / chunk-entry-host-*.js。不同 Devin
+// 版本的 chunk 名、混淆变量与初始化守卫都会变：
+//   3.11  Mt.isInitialized||Eu()，资源根 mu
+//   3.14  at.isInitialized||Jd()，资源根 mu
+//   3.17  pt.isInitialized||Kf()，资源根 nd
+// 因此不再硬编码锚点，而是从 chunk 里自动探测：
+//   1) 用 `<I>.isInitialized||<FN>()` 找初始化守卫；
+//   2) 在所有 `function FN(` 定义里挑函数体含 `{en:{translation:` 的那个
+//      （3.17 同 chunk 的 React 内部代码也有同名 Kf 诱饵）；
+//   3) 从 resources 初始化里提取英文资源根（直接引用 nd/mu，或伪 locale 三元里的 mu）。
 //
-//     function Eu({pseudoLocale:e=!1,englishOverrides:t}={}){
-//       let n={en:{translation: t ? JSON.parse(JSON.stringify(mu)) : mu, review:hu}};
-//       return Mt.use(Mn).init({resources:n, lng:"en", fallbackLng:"en",
-//                               ns:["translation","review"], defaultNS:"translation", …}),
-//              t && Mt.addResourceBundle("en","translation",t,!0,!0), Mt }
-//     …
-//     Mt.isInitialized || Eu()
-//
-// `mu` 就是英文资源对象本身（`mu=yl`）。**必须往 mu 上合并中文**，不能在 init 之后
-// 调 addResourceBundle —— i18next 的 initAsync 默认 true，init 完成时用 resources
-// 覆盖已有 bundle，后加的会被吃掉。这正是「载荷明明在文件里、界面却仍显示原始 key
-// （sidebar.automations）」的原因。
-//
-// 做法：在 `Mt.isInitialized||Eu()` 前插入深合并语句。
-// Devin 用 `var mu,hu,gu;` 先声明、再在 _u() 闭包里 `mu=yl` 赋值，此处 mu 已就绪；
-// `mu||(mu={})` 兼容未就绪的时序。
-//
-// ★ 必须**深合并**。载荷只覆盖一部分 key（localSettings 199 个里 57 个），
-//   若用 Object.assign(mu, zh) 做浅合并，`mu.localSettings` 会被整个替换成只含
-//   中文子集的新对象，未翻译的 142 个 key 随之消失，界面回退成显示 key 本身
-//   （`localSettings.general.openEditorSettings.label`）。全量算下来会丢 7,843 个
-//   英文 key。所以注入一个递归合并函数，把中文逐层写进现有英文对象。
+// 必须往资源根上合并中文，不能在 init 之后调 addResourceBundle —— i18next 的
+// initAsync 默认 true，init 完成时用 resources 覆盖已有 bundle，后加的会被吃掉。
+// 载荷用 `ROOT&&(Object.assign(...),...)` 包裹：即使注入点执行时根对象尚未赋值，
+// 也只会跳过合并，不会让整条初始化链抛错。3.17 实测 WV() 调用前 Xf()→ad() 已给 nd 赋值。
 const WEBAPP_DIR = 'out/vs/workbench/devin-webapp-host';
-// 3.11 的锚点是 Mt.isInitialized||Eu()；3.14 混淆名变为 at/Jd（资源根 mu 两个版本都没变，
-// 已验证：translation:t?JSON.parse(JSON.stringify(mu)):mu, review:hu 原样保留）。
-// 两个锚点都接受：新装 Devin 自动用新锚点，旧版继续用旧锚点，互不干扰。
-const HOST_ANCHORS = ['Mt.isInitialized||Eu()', 'at.isInitialized||Jd()'];
-// 3.11 的 chunk 名以 entry-host-… 开头；3.14 变为 chunk-entry-host-…（Vite/rolldown 新前缀）。
-const HOST_CHUNK_PREFIXES = ['entry-host-editor-mode-menu', 'chunk-entry-host-editor-mode-menu'];
 const HOST_MARK = '/*devin-zh*/';
 const HOST_END = '/*/devin-zh*/';
+const GUARD_RE = /([A-Za-z_$][\w$]*)\.isInitialized\|\|([A-Za-z_$][\w$]*)\(\)/g;
+const RESOURCE_RE = /\{en:\{translation:(?:[\w$]+\?JSON\.parse\(JSON\.stringify\(([\w$]+)\)\):)?([\w$]+)/;
 
-function hostAnchorIn(s) {
-  for (const a of HOST_ANCHORS) if (s.includes(a)) return a;
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function guardAnchorIn(s) {
+  GUARD_RE.lastIndex = 0;
+  const m = GUARD_RE.exec(s);
+  return m ? m[1] + '.isInitialized||' + m[2] + '()' : null;
+}
+
+function detectHostInSource(s, chunk) {
+  GUARD_RE.lastIndex = 0;
+  let m;
+  while ((m = GUARD_RE.exec(s))) {
+    const instance = m[1];
+    const fn = m[2];
+    const needle = 'function ' + fn + '(';
+    let at = 0;
+    while ((at = s.indexOf(needle, at)) >= 0) {
+      const body = s.slice(at, at + 800);
+      if (body.includes('{en:{translation:')) {
+        const r = RESOURCE_RE.exec(body);
+        if (r) {
+          return {
+            chunk,
+            anchor: instance + '.isInitialized||' + fn + '()',
+            root: r[1] || r[2],
+          };
+        }
+      }
+      at += needle.length;
+    }
+  }
   return null;
 }
 
-function findHostChunk(app) {
+function findHostTarget(app) {
   const dir = path.join(app, WEBAPP_DIR, 'assets');
   if (!fs.existsSync(dir)) return null;
   for (const f of fs.readdirSync(dir)) {
-    if (!HOST_CHUNK_PREFIXES.some((p) => f.startsWith(p)) || !f.endsWith('.js')) continue;
+    if (!(f.startsWith('entry-host-') || f.startsWith('chunk-entry-host-')) || !f.endsWith('.js')) continue;
     const p = path.join(dir, f);
     try {
-      if (hostAnchorIn(fs.readFileSync(p, 'utf8'))) return p;
+      const found = detectHostInSource(fs.readFileSync(p, 'utf8'), p);
+      if (found) return found;
     } catch { }
   }
   return null;
 }
 
 /**
- * 生成注入片段：把中文逐命名空间合并进 mu。
+ * 生成注入片段：把中文逐命名空间合并进资源根。
  *
  * resources 的形状是 `{ ns: { "点号key": 文案 } }` —— 只有**两层**，
  * 第二层的 key 是带点号的扁平字符串（`"general.openEditorSettings.label"`），
  * 不是嵌套对象。所以「深合并」等于「对每个命名空间各做一次 Object.assign」，
  * 不需要递归函数：
  *
- *   Object.assign(mu["settings"]||(mu["settings"]={}), {…}),
- *   Object.assign(mu["sidebar"]||(mu["sidebar"]={}), {…})
+ *   Object.assign(ROOT["settings"]||(ROOT["settings"]={}), {…}),
+ *   Object.assign(ROOT["sidebar"]||(ROOT["sidebar"]={}), {…})
  *
  * 这样既覆盖中文，又保留该命名空间里未被翻译的英文 key。
  * 用递归函数会踩两个坑：`function` 声明不能出现在逗号表达式里（语法错误），
  * 以及把点号 key 当路径展开会破坏原有结构。
  */
-function makePayload(zh) {
+function makePayload(zh, root) {
   const parts = [];
   for (const ns of Object.keys(zh)) {
     // 命名空间名本身是安全标识符时用 .x，否则用 ["x"]
     const init = /^[A-Za-z_$][\w$]*$/.test(ns)
-      ? 'mu.' + ns + '||(mu.' + ns + '={})'
-      : 'mu[' + JSON.stringify(ns) + ']||(mu[' + JSON.stringify(ns) + ']={})';
+      ? root + '.' + ns + '||(' + root + '.' + ns + '={})'
+      : root + '[' + JSON.stringify(ns) + ']||(' + root + '[' + JSON.stringify(ns) + ']={})';
     parts.push('Object.assign(' + init + ',' + JSON.stringify(zh[ns]) + ')');
   }
-  return HOST_MARK + parts.join(',') + HOST_END;
+  return HOST_MARK + root + '&&(' + parts.join(',') + ')' + HOST_END;
+}
+
+function stripAnchorTrailingComma(source, anchor) {
+  if (!anchor) return source;
+  return source.replace(new RegExp(escapeRegExp(anchor) + ',(\\s*\\})', 'g'),
+    function (_m, tail) { return anchor + tail; });
 }
 
 // 用当前 Electron/Node 对完整 ES module 做语法检查。先在临时文件验证，失败则不碰原 chunk。
@@ -391,13 +416,13 @@ function applyWebappI18n(ctx) {
   const zh = readJson(path.join(ctx.extensionPath, 'assets', 'webapp-i18n.json'));
   if (!zh) { log('缺少 webapp-i18n.json，跳过 webapp 层'); return { webapp: false, changed: false }; }
 
-  const chunk = findHostChunk(app);
-  if (!chunk) {
+  const target = findHostTarget(app);
+  if (!target) {
     log('未找到 webapp-host 的 i18n 入口（Devin 版本可能已变更），跳过 webapp 层');
     return { webapp: false, changed: false };
   }
-
-  const payload = makePayload(zh);
+  const chunk = target.chunk;
+  const payload = makePayload(zh, target.root);
 
   let s = fs.readFileSync(chunk, 'utf8');
 
@@ -410,19 +435,27 @@ function applyWebappI18n(ctx) {
     backup(chunk);
     // 旧式载荷形如 `/*devin-zh*/Mt.isInitialized||Eu(),Mt.addResourceBundle(…)`，
     // 锚点被吞进了载荷里 —— 先整体摘掉，再补回锚点，最后把新载荷插到锚点之前。
-    let next = s.slice(0, a0) + s.slice(b0 + HOST_END.length);
-    let anchor = hostAnchorIn(next);
+    // 新形态把分隔逗号写在 HOST_END 之外（`payload + ',' + anchor`）。锚点不在载荷内时，
+    // 这个逗号是注入时加的，必须随载荷一起摘掉。否则守卫若在 `;`、`return `、`(`、`&&`
+    // 或带空白的 `{` 之后，升级会留下 `;,/*devin-zh*/` 这类孤立逗号，node --check 失败
+    // 并放弃更新。旧式载荷把锚点吞在内部，HOST_END 后的逗号属于原文件，不能吃掉。
+    const end0 = b0 + HOST_END.length + (!guardAnchorIn(old) && s[b0 + HOST_END.length] === ',' ? 1 : 0);
+    let next = s.slice(0, a0) + s.slice(end0);
+    const redetected = detectHostInSource(next, chunk);
+    let anchor = redetected && redetected.anchor;
     if (!anchor) {
-      // 锚点原本在载荷内部，摘掉后需要补回。优先用当前 chunk 的守卫形态（3.11 或 3.14），
+      // 锚点原本在载荷内部，摘掉后需要补回。用同一守卫正则从旧载荷里恢复，
       // 再退回闭包尾 `cL=s(),` 定位。
-      const guard = HOST_ANCHORS.find((a) => old.includes(a)) || HOST_ANCHORS[0];
-      const near = next.slice(Math.max(0, a0 - 60), a0);
-      if (/cL=s\(\),$/.test(near)) {
-        next = next.slice(0, a0) + guard + ',' + next.slice(a0);
-      } else {
-        next = next.replace(/(cL=s\(\),)\s*/, '$1' + guard + ',');
+      const guard = guardAnchorIn(old);
+      if (guard) {
+        const near = next.slice(Math.max(0, a0 - 60), a0);
+        if (/cL=s\(\),$/.test(near)) {
+          next = next.slice(0, a0) + guard + ',' + next.slice(a0);
+        } else {
+          next = next.replace(/(cL=s\(\),)\s*/, '$1' + guard + ',');
+        }
+        anchor = guardAnchorIn(next) || guard;
       }
-      anchor = hostAnchorIn(next);
     }
     if (anchor) {
       const at2 = next.indexOf(anchor);
@@ -438,30 +471,26 @@ function applyWebappI18n(ctx) {
       // 旧载荷两侧原本各有一个表达式分隔逗号；整体摘掉再插入会留下 `,,/*devin-zh*/`。
       // 只收敛注入点处的重复逗号，不改其它代码。
       next = next.replace(/,(?:\s*,)+\s*\/\*devin-zh\*\//g, ',' + HOST_MARK);
-      // 锚点原本紧跟的逗号可能变成尾逗号（`…,Mt.isInitialized||Eu(),}`），必须收敛，
-      // 否则整个 chunk 语法错误、Devin 起不来。对两种守卫形态都做。
-      for (const a of HOST_ANCHORS) {
-        next = next.replace(new RegExp(a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ',(\\s*\\})', 'g'), '$1$2');
-      }
+      // 锚点原本紧跟的逗号可能变成尾逗号（`…,pt.isInitialized||Kf(),}`），必须收敛，
+      // 否则整个 chunk 语法错误、Devin 起不来。
+      next = stripAnchorTrailingComma(next, anchor);
     }
     if (!writeValidWebappChunk(chunk, next)) return { webapp: false, changed: false };
-    log('已更新 webapp 中文资源（' + Object.keys(zh).length + ' 个命名空间根）');
+    log('已更新 webapp 中文资源（' + Object.keys(zh).length + ' 个命名空间根，资源根 ' + target.root + '）');
     return { webapp: true, changed: true };
   }
 
-  const anchor = hostAnchorIn(s);
-  const at = anchor ? s.indexOf(anchor) : -1;
+  const anchor = target.anchor;
+  const at = s.indexOf(anchor);
   if (at < 0) return { webapp: false, changed: false };
   backup(chunk);
-  // 必须插在锚点**之前**：Object.assign 先改 mu，init 守卫函数（Eu()/Jd()）的 init
-  // 才会把中文一并注册。插在之后则 init 已用旧 mu 完成，改 mu 不再影响已注册的 resources。
+  // 必须插在锚点**之前**：Object.assign 先改资源根，init 守卫函数的 init
+  // 才会把中文一并注册。插在之后则 init 已用旧资源完成，改根对象不再影响已注册的 resources。
   s = s.slice(0, at) + payload + ',' + s.slice(at);
-  for (const a of HOST_ANCHORS) {
-    s = s.replace(new RegExp(a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ',(\\s*\\})', 'g'), '$1$2');
-  }
+  s = stripAnchorTrailingComma(s, anchor);
   // 语法自检：写坏 chunk 会让 Devin 起不来，宁可跳过也不落盘
   if (!writeValidWebappChunk(chunk, s)) return { webapp: false, changed: false };
-  log('已注入 webapp 中文资源（' + Object.keys(zh).length + ' 个命名空间根）');
+  log('已注入 webapp 中文资源（' + Object.keys(zh).length + ' 个命名空间根，资源根 ' + target.root + '）');
   return { webapp: true, changed: true };
 }
 
@@ -560,10 +589,11 @@ function collectStatus(ctx) {
     if (extTotal) out.push('扩展贡献点汉化 : ' + extOk + ' / ' + extTotal);
 
     // webapp i18next
-    const chunk = findHostChunk(app);
+    const target = findHostTarget(app);
+    const chunk = target && target.chunk;
     let wa = false;
     try { wa = !!(chunk && fs.readFileSync(chunk, 'utf8').includes(HOST_MARK)); } catch { }
-    out.push('Agent UI i18next : ' + (chunk ? (wa ? '✓ 已注入' : '✗ 未注入') : '未找到入口'));
+    out.push('Agent UI i18next : ' + (chunk ? (wa ? '✓ 已注入' : '✗ 未注入') + '（资源根 ' + target.root + '）' : '未找到入口'));
 
     // DOM
     for (const [rel] of PAGES) {

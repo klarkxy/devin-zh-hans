@@ -18,5 +18,5 @@ python tools/build_vsix.py           # 7. 打包输出至 build/
 
 - **改词典后必须重跑 `build_dom.py`**：`dist/devin-zh-dom.js` 随 VSIX 分发且必须提交；`extension.js` 只复制该文件，不现场生成。
 - **不要伪造 `languagepacks.json` 哈希**：第 2 层通过 `package.nls.zh-cn.json` 生效，无需改写 `languagepacks.json`。
-- **Devin 升级导致第 3 层锚点变化时**：重新定位 i18next 初始化语句，同步更新 `extension.js` 中的 `HOST_ANCHORS` 与 `HOST_CHUNK_PREFIXES`，并用 `node tools/verify_layers.js --apply` 沙盒验证幂等性。
+- **Devin 升级导致第 3 层锚点变化时**：运行时会在 `entry-host-*` / `chunk-entry-host-*` chunk 中自动探测初始化守卫、初始化函数与资源根；若探测失败，先按新产物修正 `detectHostInSource` 的守卫/资源根正则，并用 `node tools/verify_layers.js --apply` 沙盒验证幂等性。
 - **发版一致性**：打 `v<version>` tag 前同步更新 `package.json` 的 `version` 与 `CHANGELOG.md`，CI 会强校验 tag 与版本一致。

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.2
+
+适配 **Devin 3.17.21**。
+
+- **DOM 层支持 shadow DOM。** 3.17 的 `devin-desktop-shadow-dom` 启动旗标把整个
+  Agent webapp 挂进 open shadow root；DOM 翻译器现在钩住 `attachShadow`、跟踪并观察
+  所有 open shadow root，遍历与跳过逻辑都能跨越 shadow 边界。
+- **Agent UI i18next 层自动探测入口。** 不再硬编码 chunk 前缀、初始化守卫或资源根；
+  自动识别 3.17 的 `chunk-entry-host-standalone-*.js`、`pt.isInitialized||Kf()` 与
+  资源根 `nd`，同时保留 3.11/3.14（`Mt/Eu`、`at/Jd`、资源根 `mu`）兼容。
+- **注入载荷带根对象保护。** `ROOT&&(...)` 形式在资源根尚未赋值时不会打断 Devin
+  自身初始化；仍按命名空间合并，保留未翻译的英文 key。
+
 ## 1.3.1
 
 适配 **windsurf 3.14.30825 / 30833**，并修复 issue #3 报告的「更新后汉化失效」。

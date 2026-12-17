@@ -134,25 +134,56 @@ if LP:
           "下次启动 Devin 或执行 `Devin 中文: 重新应用汉化` 即可恢复）")
 
 # ── 4. webapp i18n 与 DOM ──
+# 与 extension.js 同一探测：entry-host-* / chunk-entry-host-* 中的
+# `<I>.isInitialized||<FN>()`，且 FN 函数体含 `{en:{translation:`。
+# 3.17.21 的 chunk 是 chunk-entry-host-standalone-*，守卫是 pt.isInitialized||Kf()。
+_GUARD_RE = re.compile(r"([A-Za-z_$][\w$]*)\.isInitialized\|\|([A-Za-z_$][\w$]*)\(\)")
+
+
+def _host_chunk_name(name):
+    return name.endswith(".js") and (
+        name.startswith("entry-host-") or name.startswith("chunk-entry-host-"))
+
+
+def _webapp_anchor(src):
+    for m in _GUARD_RE.finditer(src):
+        fn = m.group(2)
+        needle = "function " + fn + "("
+        at = 0
+        while True:
+            at = src.find(needle, at)
+            if at < 0:
+                break
+            body = src[at:at + 800]
+            if "{en:{translation:" in body:
+                return m.group(1) + ".isInitialized||" + fn + "()"
+            at += len(needle)
+    return None
+
+
 P("\n## 4. Agent UI（webapp-host）与 DOM 层\n")
 chunk = None
+chunk_src = None
 if os.path.isdir(WEBAPP_DIR):
-    # 3.11 前缀 entry-host-…；3.14 前缀 chunk-entry-host-…（双前缀都认）。
-    _prefixes = ("entry-host-editor-mode-menu", "chunk-entry-host-editor-mode-menu")
     for f in sorted(os.listdir(WEBAPP_DIR)):
-        if not f.startswith(_prefixes):
+        if not _host_chunk_name(f):
             continue
         p = os.path.join(WEBAPP_DIR, f)
         s = open(p, "r", encoding="utf-8", errors="ignore").read()
-        if "/*devin-zh*/" in s:
+        if "/*devin-zh*/" in s and _webapp_anchor(s):
             chunk = p
+            chunk_src = s
             break
 P("- webapp i18next 载荷 : %s" % (("✅ `%s`" % os.path.basename(chunk)) if chunk else "❌ 未注入"))
-if chunk:
-    s = open(chunk, "r", encoding="utf-8", errors="ignore").read()
-    P("  - 使用 Devin 自带的 `addResourceBundle(\"en\",\"translation\",…)` : %s"
-      % ("✅" if 'addResourceBundle("en","translation"' in s else "❌"))
-    P("  - 原始初始化锚点保留 : %s" % ("✅" if "Mt.isInitialized||Eu()" in s else "❌"))
+if chunk_src is not None:
+    s = chunk_src
+    payload_at = s.find("/*devin-zh*/")
+    payload_end = s.find("/*/devin-zh*/", payload_at + 1)
+    payload = s[payload_at:payload_end] if payload_at >= 0 and payload_end > payload_at else ""
+    merged = ("Object.assign(" in payload and "&&(" in payload) or 'addResourceBundle("en","translation"' in s
+    P("  - 中文资源合并载荷 : %s" % ("✅" if merged else "❌"))
+    anchor = _webapp_anchor(s)
+    P("  - 原始初始化锚点保留 : %s" % (("✅ `%s`" % anchor) if anchor else "❌"))
     P("  - 载荷份数（应为 1） : %d" % s.count("/*devin-zh*/"))
 
 wa = rd(os.path.join(_PLUGIN, "assets", "webapp-i18n.json"))

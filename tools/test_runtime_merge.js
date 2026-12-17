@@ -1,16 +1,13 @@
 /**
  * test_runtime_merge.js — 真正在 Node 里模拟 webapp 的 i18next 初始化，验证中文能查到
  *
- * 这比「文件里有载荷」强得多：它证明
- *   ① 注入后的代码语法可执行
- *   ② Object.assign 在 Eu() 之前生效，中文进入 resources
- *   ③ i18next 查 composerTips.sidebar / sidebar.automations 能拿到中文
- *
- * 用真 i18next 太重，这里用一个 30 行的最小实现，只验证「key → resources 的查找路径」。
+ * 证明注入后的逗号表达式会先改写自动探测到的资源根（3.11/3.14 为 mu，3.17 为 nd），
+ * init 随后把中文注册进 resources；未覆盖的英文 key 不丢。
  */
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 
 const APP = (() => {
   const c = [process.env.DEVIN_INSTALL,
@@ -21,16 +18,35 @@ const APP = (() => {
 
 const chunkDir = path.join(APP, 'resources', 'app', 'out', 'vs', 'workbench',
   'devin-webapp-host', 'assets');
-// 3.11 chunk 名以 entry-host-… 开头；3.14 变为 chunk-entry-host-…（双前缀动态定位）。
-const PREFIXES = ['entry-host-editor-mode-menu', 'chunk-entry-host-editor-mode-menu'];
-let chunkPath = null;
-for (const f of fs.readdirSync(chunkDir)) {
-  if (PREFIXES.some((p) => f.startsWith(p)) && f.endsWith('.js')) {
-    chunkPath = path.join(chunkDir, f);
-    break;
+const GUARD_RE = /([A-Za-z_$][\w$]*)\.isInitialized\|\|([A-Za-z_$][\w$]*)\(\)/g;
+const RESOURCE_RE = /\{en:\{translation:(?:[\w$]+\?JSON\.parse\(JSON\.stringify\(([\w$]+)\)\):)?([\w$]+)/;
+function detectHost(source, chunk) {
+  GUARD_RE.lastIndex = 0;
+  let m;
+  while ((m = GUARD_RE.exec(source))) {
+    const needle = 'function ' + m[2] + '(';
+    let at = 0;
+    while ((at = source.indexOf(needle, at)) >= 0) {
+      const body = source.slice(at, at + 800);
+      if (body.includes('{en:{translation:')) {
+        const r = RESOURCE_RE.exec(body);
+        if (r) return { chunk, anchor: m[1] + '.isInitialized||' + m[2] + '()', root: r[1] || r[2] };
+      }
+      at += needle.length;
+    }
   }
+  return null;
 }
-const src = fs.readFileSync(chunkPath, 'utf8');
+
+let host = null;
+for (const f of fs.readdirSync(chunkDir)) {
+  if (!(f.startsWith('entry-host-') || f.startsWith('chunk-entry-host-')) || !f.endsWith('.js')) continue;
+  const p = path.join(chunkDir, f);
+  host = detectHost(fs.readFileSync(p, 'utf8'), p);
+  if (host) break;
+}
+if (!host) throw new Error('未找到 webapp i18n 入口');
+console.log('入口: ' + path.basename(host.chunk) + ' / 锚点 ' + host.anchor + ' / 资源根 ' + host.root);
 
 // ── 1. 载荷直接用当前产物（不依赖安装目录里的历史形态）──
 const zhPath = path.join(__dirname, '..', 'assets', 'webapp-i18n.json');
@@ -38,9 +54,8 @@ const zh = JSON.parse(fs.readFileSync(zhPath, 'utf8'));
 console.log('载荷: ' + Object.keys(zh).length + ' 个命名空间, '
   + Object.values(zh).reduce((a, o) => a + Object.keys(o).length, 0) + ' 条');
 
-// ── 2. 模拟 Devin 的英文资源 mu（取真实 chunk 里 mu = yl 的形态）──
-// 只用截图里出现过的 key 造一个最小 mu，验证合并与查找。
-const mu = {
+// ── 2. 模拟 Devin 的英文资源根。只用截图里出现过的 key 造一个最小对象。 ──
+const rootObject = {
   sidebar: {
     automations: 'Automations',
     recent: 'Recent',
@@ -58,21 +73,29 @@ const mu = {
   settings: { highContrast: 'High contrast mode', uiFont: 'Interface font' },
 };
 
-// ── 3. 执行注入语句（与 extension.js 的 makePayload 一字不差）──
-const dz = "function __dz(a,b){for(var k in b){var v=b[k];"
-  + "if(v&&typeof v===\"object\"&&!Array.isArray(v)){"
-  + "__dz(a[k]&&typeof a[k]===\"object\"?a[k]:(a[k]={}),v)}"
-  + "else{a[k]=v}}return a}";
-const stmt = dz + ';__dz(mu||(mu={}),' + JSON.stringify(zh) + ')';
-eval(stmt);
+// ── 3. 执行注入语句（与 extension.js 的 makePayload 同形）──
+function payloadSource(root) {
+  const parts = [];
+  for (const ns of Object.keys(zh)) {
+    const init = /^[A-Za-z_$][\w$]*$/.test(ns)
+      ? root + '.' + ns + '||(' + root + '.' + ns + '={})'
+      : root + '[' + JSON.stringify(ns) + ']||(' + root + '[' + JSON.stringify(ns) + ']={})';
+    parts.push('Object.assign(' + init + ',' + JSON.stringify(zh[ns]) + ')');
+  }
+  return root + '&&(' + parts.join(',') + ')';
+}
+const context = {};
+context[host.root] = rootObject;
+const stmt = payloadSource(host.root);
+vm.runInNewContext(stmt, context);
 
 // ── 4. 模拟 i18next 的 key 查找：优先匹配最长命名空间，其余点号保留在扁平 key 中 ──
 function t(key) {
   const parts = key.split('.');
   for (let i = parts.length - 1; i > 0; i--) {
     const ns = parts.slice(0, i).join('.');
-    if (!mu[ns]) continue;
-    const value = mu[ns][parts.slice(i).join('.')];
+    if (!rootObject[ns]) continue;
+    const value = rootObject[ns][parts.slice(i).join('.')];
     if (typeof value === 'string') return value;
   }
   return key;
@@ -104,13 +127,8 @@ for (const [key, want] of cases) {
   console.log((ok ? '✓' : '✗') + ' ' + key.padEnd(26) + ' → ' + got);
 }
 
-// ── 5. 深合并完整性：载荷没覆盖到的英文 key 必须仍然存在 ──
-// 这是 1.2.1 的根因。载荷只覆盖一部分 key，若用 Object.assign 浅合并，
-// 整个命名空间会被替换成只含中文子集的对象，未翻译的 key 直接消失，
-// 界面回退成显示 key 本身（localSettings.general.openEditorSettings.label）。
-console.log('\n== 深合并完整性（未覆盖的英文 key 不能丢）==');
-// guard 必须是「载荷确实没覆盖」的 key —— w 批次已把 localSettings 全覆盖，
-// 改用确认不在载荷里的键（3.14 的英文 key 空间有 3.3 万个，载荷覆盖 31,961）。
+// ── 5. 合并完整性：载荷没覆盖到的英文 key 必须仍然存在 ──
+console.log('\n== 合并完整性（未覆盖的英文 key 不能丢）==');
 const zhKeys = new Set(Object.keys(zh).flatMap((ns) => Object.keys(zh[ns]).map((k) => ns + '.' + k)));
 const guards = [
   ['transcript', 'someUncoveredKey', 'Untouched English'],
@@ -122,22 +140,26 @@ for (const [ns, k, en] of guards) {
     console.log('⚠ guard ' + ns + '.' + k + ' 已被载荷覆盖，需换一个');
     process.exit(1);
   }
-  mu[ns] = mu[ns] || {};
-  mu[ns][k] = en;
+  rootObject[ns] = rootObject[ns] || {};
+  rootObject[ns][k] = en;
 }
-// 重新跑一遍注入（此时 mu 里已有上面这些「未覆盖」的英文）
-eval(stmt);
+vm.runInNewContext(stmt, context);
 let guardPass = 0;
 for (const [ns, k, en] of guards) {
-  const got = mu[ns] && mu[ns][k];
+  const got = rootObject[ns] && rootObject[ns][k];
   const ok = got === en;
   if (ok) guardPass++;
   console.log((ok ? '✓' : '✗') + ' ' + (ns + '.' + k).padEnd(50) + ' → ' + got);
 }
 
+// 根对象尚未赋值时载荷不得抛错（只会跳过本轮合并）。
+let safe = true;
+try { vm.runInNewContext('var ' + host.root + ';' + stmt, {}); } catch { safe = false; }
+console.log((safe ? '✓' : '✗') + ' 根对象未赋值时载荷不抛错');
+if (safe) guardPass++;
+
 const total = pass + guardPass;
-const want = cases.length + guards.length;
-console.log(''); console.log(total + '/' + want + ' 通过');
+const want = cases.length + guards.length + 1;
+console.log('');
+console.log(total + '/' + want + ' 通过');
 process.exit(total === want ? 0 : 1);
-
-
